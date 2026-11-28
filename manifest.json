@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "lucasmourafranco.proofread",
+  "name": "Proofread",
+  "version": "1.0.0",
+  "author": "Lucas Moura Franco",
+  "description": "Fix the grammar of the selected text with Claude Code, Codex, or any agent, review the changes, and replace it in place",
+  "homepage": "https://github.com/LucasMouraFranco/omarchy-proofread",
+  "license": "MIT",
+  "kinds": [
+    "panel"
+  ],
+  "entryPoints": {
+    "panel": "App.qml"
+  }
+}

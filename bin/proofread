@@ -1,0 +1,350 @@
+#!/bin/bash
+# Proofread: fix the grammar of the selected text with an AI agent.
+#
+# The panel (App.qml) drives these steps; each works on its own too:
+#
+#   proofread capture                  copy the selection of the focused window
+#   proofread fix <agent> [model] [effort] [speed] [command]
+#                                      fix the captured text, print the result
+#   proofread models <claude|codex>    list the agent's models as JSON
+#   proofread paste                    paste the fix over the selection
+#   proofread cancel                   forget the captured text
+#   proofread menu-entry [--remove]    add/remove the Super+Space menu entry
+#
+# The text lives only in $XDG_RUNTIME_DIR/proofread (private, in memory) from
+# capture until paste or cancel. It is never put on a command line.
+
+set -u
+
+VERSION=1.0.0
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/proofread"
+PROMPT='Fix the grammar, spelling, and punctuation of the text the user sends.
+Keep the meaning, tone, language, and formatting. Change as little as possible.
+Reply with only the corrected text: no quotes, no explanations.'
+
+die() {
+    printf '%s\n' "$1" >&2
+    exit 1
+}
+
+# Keys go through wtype. Hyprland's own key sender (what Omarchy's universal
+# Super+C uses) resolves key names through the main keyboard, and with an
+# input method like fcitx5 that keyboard's keymap can be unusable: the keys
+# silently go nowhere.
+send_keys() { # <wtype args...>
+    wtype "$@"
+}
+
+# Copying runs right after the Proofread keybind, often while its keys are
+# still held, and Hyprland merges held modifiers into wtype's. So copy with
+# Ctrl+Insert, which every toolkit understands: with Super still down it
+# arrives as Super+Ctrl+Insert, which nothing is bound to and the app ignores,
+# and we just try again until the keys are let go. (Ctrl+C would arrive as
+# Super+Ctrl+C, which Omarchy binds to the capture menu.) Terminals copy with
+# Ctrl+Shift+C.
+send_copy() { # <is_terminal>
+    if [[ $1 == 1 ]]; then
+        send_keys -M ctrl -M shift -k c -m shift -m ctrl
+    else
+        send_keys -M ctrl -k Insert -m ctrl
+    fi
+}
+
+send_paste() { # <is_terminal>
+    if [[ $1 == 1 ]]; then
+        send_keys -M ctrl -M shift -k v -m shift -m ctrl
+    else
+        send_keys -M ctrl -k v -m ctrl
+    fi
+}
+
+text_clipboard() {
+    wl-paste --list-types 2>/dev/null | grep -q '^text/' && wl-paste --no-newline 2>/dev/null
+}
+
+# Copies marked --sensitive stay out of clipboard histories, the way password
+# managers' copies do.
+restore_clipboard() { # <text>
+    if [[ -n $1 ]]; then
+        printf '%s' "$1" | wl-copy --sensitive
+    else
+        wl-copy --clear
+    fi
+}
+
+cmd_capture() {
+    rm -rf "$STATE_DIR"
+    mkdir -m 700 -p "$STATE_DIR" || die "Could not create $STATE_DIR"
+
+    # Started from the Omarchy menu, the menu is still closing; give focus a
+    # moment to return to the app.
+    sleep "${PROOFREAD_CAPTURE_DELAY:-0.2}"
+
+    local window address is_terminal=0
+    window=$(hyprctl activewindow)
+    address=$(awk '/^Window /{print "0x" $2; exit}' <<< "$window")
+    [[ -n $address ]] || die 'No focused window.'
+    # Omarchy tags terminals; fall back to the class for other setups.
+    if grep -qE 'tags: .*terminal' <<< "$window" ||
+        grep -qiE 'class: .*(ghostty|alacritty|kitty|foot|terminal)' <<< "$window"; then
+        is_terminal=1
+    fi
+    echo "$address $is_terminal" > "$STATE_DIR/target"
+
+    # Copy like Raycast does, by sending Ctrl+C. Not every app (Electron ones,
+    # for example) shares its selection through the primary selection, so
+    # that is only the fallback.
+    local old_clipboard
+    old_clipboard=$(text_clipboard)
+    wl-copy --clear
+    # About 1.5s of tries: enough to let go of the keybind.
+    local attempt
+    for attempt in {1..10}; do
+        send_copy "$is_terminal"
+        for _ in 1 2 3; do
+            sleep 0.05
+            wl-paste --no-newline > "$STATE_DIR/original" 2>/dev/null && [[ -s $STATE_DIR/original ]] && break 2
+        done
+    done
+    if [[ ! -s $STATE_DIR/original ]]; then
+        wl-paste --primary --no-newline > "$STATE_DIR/original" 2>/dev/null
+    fi
+    restore_clipboard "$old_clipboard"
+
+    cat "$STATE_DIR/original"
+}
+
+# effort: "" for the model's default, a level the model lists, or "off"
+# (Claude: no thinking). speed: "" for the agent's default, "fast" (Claude
+# fast mode), or a Codex service tier such as "priority" or "ultrafast".
+cmd_fix() { # <agent> [model] [effort] [speed] [command]
+    local agent=${1:-} model=${2:-} effort=${3:-} speed=${4:-} command=${5:-}
+    [[ -s $STATE_DIR/original ]] || die 'No text to fix. Select some text first.'
+    # Run where there is nothing to read but the text, and keep the agent's
+    # log out of the way; its last line explains a failure.
+    cd "$STATE_DIR" || die "Could not open $STATE_DIR"
+    exec 3>&2 2> "$STATE_DIR/agent.log"
+
+    # Every agent reads the text on stdin and prints the fix on stdout.
+    case $agent in
+        claude)
+            command -v claude >/dev/null || { exec 2>&3; die 'Claude Code is not installed (the claude command).'; }
+            local args=(-p --tools '' --no-session-persistence --system-prompt "$PROMPT")
+            [[ -n $model ]] && args+=(--model "$model")
+            if [[ $effort == off ]]; then
+                args+=(--thinking disabled)
+            elif [[ -n $effort ]]; then
+                args+=(--effort "$effort")
+            fi
+            # Always say, so a fastMode in the user's own settings does not
+            # leak in for a model that can't do it.
+            if [[ $speed == fast ]]; then
+                args+=(--settings '{"fastMode":true}')
+            else
+                args+=(--settings '{"fastMode":false}')
+            fi
+            claude "${args[@]}" < "$STATE_DIR/original" > "$STATE_DIR/fixed.raw"
+            ;;
+        codex)
+            command -v codex >/dev/null || { exec 2>&3; die 'Codex is not installed (the codex command).'; }
+            local args=(exec --skip-git-repo-check --ephemeral -s read-only)
+            [[ -n $model ]] && args+=(-m "$model")
+            [[ $effort =~ ^[a-z]+$ ]] && args+=(-c "model_reasoning_effort=\"$effort\"")
+            [[ $speed =~ ^[a-z]+$ ]] && args+=(-c "service_tier=\"$speed\"")
+            { printf '%s\n\n---\n' "$PROMPT"; cat "$STATE_DIR/original"; } |
+                codex "${args[@]}" - > "$STATE_DIR/fixed.raw"
+            ;;
+        custom)
+            [[ -n $command ]] || { exec 2>&3; die 'Set the command for your agent first.'; }
+            # The user's own command, run by their shell. It gets the
+            # instructions and the text on stdin.
+            { printf '%s\n\n---\n' "$PROMPT"; cat "$STATE_DIR/original"; } |
+                sh -c "$command" > "$STATE_DIR/fixed.raw"
+            ;;
+        *)
+            exec 2>&3
+            die "Unknown agent: $agent"
+            ;;
+    esac
+    local status=$?
+    exec 2>&3 3>&-
+    if ((status != 0)); then
+        local reason
+        reason=$(grep -v '^[[:space:]]*$' "$STATE_DIR/agent.log" | tail -n1)
+        die "The agent failed (exit code $status)${reason:+: $reason}"
+    fi
+    [[ -s $STATE_DIR/fixed.raw ]] || die 'The agent returned nothing.'
+
+    # Agents end their answer with a newline; keep one only if the selection
+    # had one, so the paste lines up with what it replaces.
+    local fixed
+    fixed=$(<"$STATE_DIR/fixed.raw")
+    [[ $(tail -c1 "$STATE_DIR/original") == '' ]] && fixed+=$'\n'
+    printf '%s' "$fixed" > "$STATE_DIR/fixed"
+    rm -f "$STATE_DIR/fixed.raw"
+    cat "$STATE_DIR/fixed"
+}
+
+# The models an agent offers, as JSON for the settings:
+#   [{ value, label, description, efforts: [...], defaultEffort, thinkingOff,
+#      speeds: [{ value, label, description }] }]
+# Also saved in ~/.cache/proofread, which the panel shows while this runs.
+cmd_models() { # <claude|codex>
+    local agent=${1:-} raw
+    case $agent in
+        claude)
+            command -v claude >/dev/null || die 'Claude Code is not installed (the claude command).'
+            # The same initialize request the Agent SDK sends; its answer
+            # lists the models this account can use.
+            cd "${XDG_RUNTIME_DIR:-/tmp}" || true
+            raw=$(echo '{"type":"control_request","request_id":"proofread","request":{"subtype":"initialize"}}' |
+                timeout 30 claude -p --input-format stream-json --output-format stream-json --verbose --no-session-persistence 2>/dev/null)
+            ;;
+        codex)
+            command -v codex >/dev/null || die 'Codex is not installed (the codex command).'
+            raw=$(timeout 30 codex debug models 2>/dev/null)
+            ;;
+        *) die "Unknown agent: $agent" ;;
+    esac
+    [[ -n $raw ]] || die "Could not list the $agent models."
+
+    local cache="${XDG_CACHE_HOME:-$HOME/.cache}/proofread"
+    mkdir -p "$cache"
+    python3 -c "$MODELS_PY" "$agent" <<< "$raw" > "$cache/models-$agent.json.tmp" &&
+        mv "$cache/models-$agent.json.tmp" "$cache/models-$agent.json" ||
+        die "Could not read the $agent models."
+    cat "$cache/models-$agent.json"
+}
+
+MODELS_PY='
+import json, sys
+
+agent = sys.argv[1]
+models = []
+
+def text(value, limit=120):
+    return str(value or "")[:limit]
+
+if agent == "claude":
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        if msg.get("type") != "control_response":
+            continue
+        for m in (msg.get("response") or {}).get("response", {}).get("models", []):
+            efforts = [text(e, 20) for e in m.get("supportedEffortLevels") or []] if m.get("supportsEffort") else []
+            models.append({
+                "value": text(m.get("value"), 80),
+                "label": text(m.get("displayName") or m.get("value"), 60),
+                "description": text(m.get("description")),
+                "efforts": efforts,
+                "defaultEffort": "",
+                "thinkingOff": bool(m.get("supportsThinkingOff")),
+                "speeds": [{"value": "fast", "label": "Fast", "description": "Faster output, uses more of your plan"}] if m.get("supportsFastMode") else [],
+            })
+        break
+else:
+    for m in json.load(sys.stdin).get("models", []):
+        if m.get("visibility") != "list":
+            continue
+        models.append({
+            "value": text(m.get("slug"), 80),
+            "label": text(m.get("display_name") or m.get("slug"), 60),
+            "description": text(m.get("description")),
+            "efforts": [text(r.get("effort"), 20) for r in m.get("supported_reasoning_levels") or []],
+            "defaultEffort": text(m.get("default_reasoning_level"), 20),
+            "thinkingOff": False,
+            "speeds": [{"value": text(t.get("id"), 40), "label": text(t.get("name"), 40), "description": text(t.get("description"))}
+                       for t in m.get("service_tiers") or []],
+        })
+
+models = [m for m in models if m["value"]]
+if not models:
+    sys.exit(1)
+json.dump(models, sys.stdout)
+'
+
+cmd_paste() {
+    [[ -s $STATE_DIR/fixed && -s $STATE_DIR/target ]] || die 'Nothing to paste.'
+    local address is_terminal
+    read -r address is_terminal < "$STATE_DIR/target"
+
+    sleep 0.15 # let the panel close and give the keyboard back
+    hyprctl dispatch "hl.dsp.focus({ window = \"address:$address\" })" >/dev/null
+    sleep 0.1
+
+    # Paste through the clipboard, then put the old clipboard back.
+    local old_clipboard
+    old_clipboard=$(text_clipboard)
+    wl-copy --sensitive < "$STATE_DIR/fixed"
+    sleep 0.1
+    send_paste "$is_terminal"
+    sleep 0.5
+    restore_clipboard "$old_clipboard"
+    rm -rf "$STATE_DIR"
+}
+
+cmd_cancel() {
+    rm -rf "$STATE_DIR"
+}
+
+MENU_ID='trigger.proofread'
+MENU_COMMENT='  // Added by the Proofread plugin; `proofread menu-entry --remove` takes it out.'
+MENU_LINE='  "trigger.proofread": {"icon":"󰓆","label":"Proofread","aliases":["grammar","fix grammar","spelling"],"description":"Fix the grammar of the selected text","action":"omarchy-shell shell summon lucasmourafranco.proofread '"'{}'"'"},'
+
+# Put Proofread in the Omarchy menu (Super+Space: Trigger > Proofread, or
+# search "proofread"), or take it out again.
+cmd_menu_entry() {
+    local path="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
+    local current=''
+    [[ -f $path ]] && current=$(<"$path")
+    # Drop our lines, wherever they are.
+    local kept
+    kept=$(grep -vF -e "\"$MENU_ID\"" -e 'Added by the Proofread plugin' <<< "$current")
+
+    if [[ ${1:-} != --remove ]]; then
+        if [[ -z ${kept//[[:space:]]/} ]]; then
+            kept=$'{\n}'
+        fi
+        # Insert right after the opening brace.
+        grep -qx '{' <<< "$kept" || die "$path does not start with a lone {; add the entry by hand."
+        kept=$(awk -v c="$MENU_COMMENT" -v l="$MENU_LINE" '!done && $0 == "{" { print; print c; print l; done = 1; next } { print }' <<< "$kept")
+    fi
+
+    mkdir -p "$(dirname "$path")"
+    printf '%s\n' "$kept" > "$path.tmp" && mv "$path.tmp" "$path"
+    if [[ ${1:-} == --remove ]]; then
+        echo 'Removed Proofread from the Omarchy menu.'
+    else
+        echo 'Added Proofread to the Omarchy menu (Super+Space, search "proofread").'
+    fi
+}
+
+usage() {
+    cat <<EOF
+proofread $VERSION: fix the grammar of the selected text with an AI agent
+
+  proofread capture                        copy the selection of the focused window
+  proofread fix <claude|codex|custom> [model] [effort] [speed] [command]
+                                           fix the captured text and print it
+  proofread models <claude|codex>          list the models as JSON (and cache them)
+  proofread paste                          paste the fix over the selection
+  proofread cancel                         forget the captured text
+  proofread menu-entry [--remove]          add/remove the Super+Space menu entry
+
+Open the panel with: omarchy-shell shell summon lucasmourafranco.proofread '{}'
+EOF
+}
+
+case ${1:-} in
+    capture) cmd_capture ;;
+    fix) shift; cmd_fix "$@" ;;
+    models) shift; cmd_models "$@" ;;
+    paste) cmd_paste ;;
+    cancel) cmd_cancel ;;
+    menu-entry) shift; cmd_menu_entry "$@" ;;
+    -h | --help | help | '') usage ;;
+    *) usage >&2; exit 1 ;;
+esac
