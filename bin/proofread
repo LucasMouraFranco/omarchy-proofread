@@ -27,39 +27,34 @@ die() {
     exit 1
 }
 
-# Keys go through wtype. Hyprland's own key sender (what Omarchy's universal
-# Super+C uses) resolves key names through the main keyboard, and with an
-# input method like fcitx5 that keyboard's keymap can be unusable: the keys
-# silently go nowhere.
-send_keys() { # <wtype args...>
-    wtype "$@"
+# Keys go through Hyprland, the way Omarchy's universal Super+C/V do, to the
+# focused window with exactly these modifiers: keys still held from the
+# Proofread keybind don't mix in. (wtype swaps in its own keymap on every run,
+# and Chromium and Electron apps sometimes read a key with the previous one,
+# so the copy or paste turned into a different key or nothing.) Down and up
+# are separate because a one-shot shortcut can leave the key stuck.
+send_shortcut() { # <mods> <key>
+    hyprctl dispatch "hl.dsp.send_key_state({ mods = \"$1\", key = \"$2\", state = \"down\" })" >/dev/null
+    sleep 0.05
+    hyprctl dispatch "hl.dsp.send_key_state({ mods = \"$1\", key = \"$2\", state = \"up\" })" >/dev/null
 }
 
-# Copying runs right after the Proofread keybind, often while its keys are
-# still held, and Hyprland merges held modifiers into wtype's. So copy with
-# Ctrl+Insert, which every toolkit understands: with Super still down it
-# arrives as Super+Ctrl+Insert, which nothing is bound to and the app ignores,
-# and we just try again until the keys are let go. (Ctrl+C would arrive as
-# Super+Ctrl+C, which Omarchy binds to the capture menu.) Terminals copy with
-# Ctrl+Shift+C.
+# Terminals copy and paste with Ctrl+Shift; Ctrl+C there would interrupt.
 send_copy() { # <is_terminal>
-    if [[ $1 == 1 ]]; then
-        send_keys -M ctrl -M shift -k c -m shift -m ctrl
-    else
-        send_keys -M ctrl -k Insert -m ctrl
-    fi
+    if [[ $1 == 1 ]]; then send_shortcut 'CTRL SHIFT' C; else send_shortcut CTRL C; fi
 }
 
 send_paste() { # <is_terminal>
-    if [[ $1 == 1 ]]; then
-        send_keys -M ctrl -M shift -k v -m shift -m ctrl
-    else
-        send_keys -M ctrl -k v -m ctrl
-    fi
+    if [[ $1 == 1 ]]; then send_shortcut 'CTRL SHIFT' V; else send_shortcut CTRL V; fi
 }
 
 text_clipboard() {
-    wl-paste --list-types 2>/dev/null | grep -q '^text/' && wl-paste --no-newline 2>/dev/null
+    wl-paste --list-types 2>/dev/null | grep -q '^text/' && wl-paste --no-newline --type text 2>/dev/null
+}
+
+# Copies marked sensitive (passwords, and our own restores) carry this hint.
+clipboard_is_sensitive() {
+    wl-paste --list-types 2>/dev/null | grep -qx 'x-kde-passwordManagerHint'
 }
 
 # Copies marked --sensitive stay out of clipboard histories, the way password
@@ -91,23 +86,35 @@ cmd_capture() {
     fi
     echo "$address $is_terminal" > "$STATE_DIR/target"
 
-    # Copy like Raycast does, by sending Ctrl+C. Not every app (Electron ones,
-    # for example) shares its selection through the primary selection, so
-    # that is only the fallback.
-    local old_clipboard
+    # Copy like Raycast does, by sending Ctrl+C, and wait for the clipboard to
+    # change. Omarchy's clipboard manager puts its last entry back as soon as
+    # the clipboard is emptied, so instead of clearing it, put a one-off
+    # marker there and wait for the copy to replace it. (The primary
+    # selection is no fallback: when the app has nothing selected it still
+    # holds whatever was last selected anywhere else.)
+    local old_clipboard old_sensitive=0 marker="proofread-$$-$RANDOM$RANDOM"
     old_clipboard=$(text_clipboard)
-    wl-copy --clear
-    # About 1.5s of tries: enough to let go of the keybind.
+    clipboard_is_sensitive && old_sensitive=1
+    printf '%s' "$marker" | wl-copy --sensitive
+    # A second try covers an app that was slow to get focus back. Only two:
+    # a terminal with nothing selected passes the keys on to the program.
     local attempt
-    for attempt in {1..10}; do
+    for attempt in 1 2; do
         send_copy "$is_terminal"
-        for _ in 1 2 3; do
+        for _ in {1..10}; do
             sleep 0.05
-            wl-paste --no-newline > "$STATE_DIR/original" 2>/dev/null && [[ -s $STATE_DIR/original ]] && break 2
+            wl-paste --no-newline --type text > "$STATE_DIR/original" 2>/dev/null &&
+                [[ -s $STATE_DIR/original && $(<"$STATE_DIR/original") != "$marker" ]] && break 2
         done
     done
-    if [[ ! -s $STATE_DIR/original ]]; then
-        wl-paste --primary --no-newline > "$STATE_DIR/original" 2>/dev/null
+    [[ $(<"$STATE_DIR/original") == "$marker" ]] && : > "$STATE_DIR/original"
+
+    # Programs in a terminal that handle the mouse themselves (Claude Code,
+    # opencode, Neovim) copy as you select, so the terminal has no selection
+    # but the clipboard already has it. Not when it's a password, or our own
+    # restore from last time.
+    if [[ ! -s $STATE_DIR/original && $is_terminal == 1 && $old_sensitive == 0 ]]; then
+        printf '%s' "$old_clipboard" > "$STATE_DIR/original"
     fi
     restore_clipboard "$old_clipboard"
 

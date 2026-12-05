@@ -70,12 +70,12 @@ ollama run llama3.2
 `bin/proofread` does the work outside the shell; `App.qml` is the window
 around it.
 
-- **Copy.** It sends Ctrl+Insert (Ctrl+Shift+C in terminals) to the focused
-  window with `wtype`, then puts your clipboard back. Hyprland mixes keys you
-  are still holding from your keybind into that, so it retries for a moment:
-  while Super is down the app sees Super+Ctrl+Insert, which nothing uses, and
-  the copy goes through as soon as you let go. (Ctrl+C would arrive as
-  Super+Ctrl+C, Omarchy's capture menu.)
+- **Copy.** It sends Ctrl+C (Ctrl+Shift+C in terminals) to the focused window
+  through Hyprland, the way Omarchy's Super+C does, so keys you are still
+  holding from your keybind don't mix in. It waits for the clipboard to
+  change, then puts your clipboard back. In a terminal with nothing selected,
+  it uses what's already on the clipboard, since programs like Claude Code,
+  opencode and Neovim copy as you select (never a copy marked as a password).
 - **Fix.** The text goes to the agent on stdin. The agent runs in a private,
   empty folder with no tools (Claude Code) or a read-only sandbox (Codex).
 - **Models.** `proofread models claude` asks Claude Code for its models the
